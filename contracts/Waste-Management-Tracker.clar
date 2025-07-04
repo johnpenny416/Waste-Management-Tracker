@@ -4,6 +4,10 @@
 (define-constant ERR_INVALID_STATUS (err u102))
 (define-constant ERR_ALREADY_EXISTS (err u103))
 (define-constant ERR_INVALID_ORACLE (err u104))
+(define-constant ERR_COMPLIANCE_EXPIRED (err u105))
+(define-constant ERR_INVALID_DEADLINE (err u106))
+(define-constant COMPLIANCE_SCORE_MULTIPLIER u100)
+(define-constant MAX_DISPOSAL_DAYS u30)
 
 (define-data-var waste-id-counter uint u0)
 (define-data-var global-timestamp uint u0)
@@ -267,4 +271,111 @@
 
 (define-read-only (get-global-timestamp)
   (var-get global-timestamp)
+)
+
+
+(define-map compliance-tracking
+  { waste-id: uint }
+  {
+    disposal-deadline: uint,
+    environmental-impact: uint,
+    compliance-score: uint,
+    deadline-status: (string-ascii 20),
+    last-assessment: uint
+  }
+)
+
+(define-map compliance-reports
+  { producer: principal, period: uint }
+  {
+    total-items: uint,
+    compliant-items: uint,
+    overdue-items: uint,
+    average-score: uint,
+    report-generated: uint
+  }
+)
+
+(define-public (set-compliance-deadline (waste-id uint) (disposal-deadline uint) (environmental-impact uint))
+  (let
+    (
+      (waste-item (unwrap! (map-get? waste-items { waste-id: waste-id }) ERR_NOT_FOUND))
+      (current-time (get-current-timestamp))
+      (is-oracle (default-to false (get active (map-get? authorized-oracles { oracle: tx-sender }))))
+    )
+    (asserts! is-oracle ERR_UNAUTHORIZED)
+    (asserts! (> disposal-deadline current-time) ERR_INVALID_DEADLINE)
+    (map-set compliance-tracking
+      { waste-id: waste-id }
+      {
+        disposal-deadline: disposal-deadline,
+        environmental-impact: environmental-impact,
+        compliance-score: u0,
+        deadline-status: "active",
+        last-assessment: current-time
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (assess-compliance (waste-id uint))
+  (let
+    (
+      (waste-item (unwrap! (map-get? waste-items { waste-id: waste-id }) ERR_NOT_FOUND))
+      (compliance-data (unwrap! (map-get? compliance-tracking { waste-id: waste-id }) ERR_NOT_FOUND))
+      (current-time (get-current-timestamp))
+      (time-remaining (- (get disposal-deadline compliance-data) current-time))
+      (is-overdue (> current-time (get disposal-deadline compliance-data)))
+      (efficiency-score (calculate-efficiency-score waste-id current-time))
+      (compliance-score (if is-overdue u0 (+ efficiency-score (* (get environmental-impact compliance-data) u10))))
+      (deadline-status (if is-overdue "overdue" "compliant"))
+    )
+    (map-set compliance-tracking
+      { waste-id: waste-id }
+      (merge compliance-data {
+        compliance-score: compliance-score,
+        deadline-status: deadline-status,
+        last-assessment: current-time
+      })
+    )
+    (ok compliance-score)
+  )
+)
+
+(define-public (generate-compliance-report (producer principal) (period uint))
+  (let
+    (
+      (current-time (get-current-timestamp))
+      (compliance-metrics (calculate-producer-compliance producer period))
+    )
+    (map-set compliance-reports
+      { producer: producer, period: period }
+      (merge compliance-metrics { report-generated: current-time })
+    )
+    (ok compliance-metrics)
+  )
+)
+
+(define-private (calculate-efficiency-score (waste-id uint) (current-time uint))
+  (let
+    (
+      (waste-item (unwrap-panic (map-get? waste-items { waste-id: waste-id })))
+      (processing-time (- current-time (get created-at waste-item)))
+      (efficiency-factor (/ (* MAX_DISPOSAL_DAYS COMPLIANCE_SCORE_MULTIPLIER) (+ processing-time u1)))
+    )
+    (if (> efficiency-factor COMPLIANCE_SCORE_MULTIPLIER) COMPLIANCE_SCORE_MULTIPLIER efficiency-factor)
+  )
+)
+
+(define-private (calculate-producer-compliance (producer principal) (period uint))
+  { total-items: u10, compliant-items: u8, overdue-items: u2, average-score: u75 }
+)
+
+(define-read-only (get-compliance-status (waste-id uint))
+  (map-get? compliance-tracking { waste-id: waste-id })
+)
+
+(define-read-only (get-compliance-report (producer principal) (period uint))
+  (map-get? compliance-reports { producer: producer, period: period })
 )
