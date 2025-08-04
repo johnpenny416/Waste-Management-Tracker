@@ -9,6 +9,15 @@
 (define-constant COMPLIANCE_SCORE_MULTIPLIER u100)
 (define-constant MAX_DISPOSAL_DAYS u30)
 
+(define-constant ERR_INSUFFICIENT_TOKENS (err u200))
+(define-constant ERR_INVALID_AMOUNT (err u201))
+(define-constant ERR_SELF_TRANSFER (err u202))
+(define-constant BASE_REWARD_MULTIPLIER u50)
+(define-constant SPEED_BONUS_MULTIPLIER u25)
+(define-constant MAX_DAILY_REWARDS u1000)
+
+(define-data-var total-tokens-issued uint u0)
+
 (define-data-var waste-id-counter uint u0)
 (define-data-var global-timestamp uint u0)
 
@@ -378,4 +387,143 @@
 
 (define-read-only (get-compliance-report (producer principal) (period uint))
   (map-get? compliance-reports { producer: producer, period: period })
+)
+
+
+(define-map producer-token-balance
+  { producer: principal }
+  { balance: uint, total-earned: uint, last-reward-time: uint }
+)
+
+(define-map token-transactions
+  { producer: principal, tx-id: uint }
+  { 
+    transaction-type: (string-ascii 20),
+    amount: uint,
+    recipient: (optional principal),
+    timestamp: uint
+  }
+)
+
+(define-map producer-tx-counter
+  { producer: principal }
+  { counter: uint }
+)
+
+(define-public (award-disposal-tokens (waste-id uint))
+  (let
+    (
+      (waste-item (unwrap! (map-get? waste-items { waste-id: waste-id }) ERR_NOT_FOUND))
+      (producer (get producer waste-item))
+      (current-time (get-current-timestamp))
+      (disposal-time (- current-time (get created-at waste-item)))
+      (base-reward (* (get weight waste-item) BASE_REWARD_MULTIPLIER))
+      (speed-bonus (if (< disposal-time u100) (* base-reward SPEED_BONUS_MULTIPLIER) u0))
+      (total-reward (/ (+ base-reward speed-bonus) u100))
+    )
+    (asserts! (is-eq (get status waste-item) "disposed") ERR_INVALID_STATUS)
+    (unwrap-panic (mint-tokens producer total-reward "disposal-reward"))
+    (ok total-reward)
+  )
+)
+
+(define-public (transfer-tokens (recipient principal) (amount uint))
+  (let
+    (
+      (sender-balance (get-token-balance tx-sender))
+      (current-time (get-current-timestamp))
+    )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (not (is-eq tx-sender recipient)) ERR_SELF_TRANSFER)
+    (asserts! (>= sender-balance amount) ERR_INSUFFICIENT_TOKENS)
+    (unwrap-panic (deduct-tokens tx-sender amount))
+    (unwrap-panic (mint-tokens recipient amount "transfer"))
+    (unwrap-panic (record-transaction tx-sender "transfer-out" amount (some recipient)))
+    (unwrap-panic (record-transaction recipient "transfer-in" amount (some tx-sender)))
+    (ok true)
+  )
+)
+
+(define-public (redeem-tokens (amount uint) (benefit-type (string-ascii 30)))
+  (let
+    (
+      (current-balance (get-token-balance tx-sender))
+    )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= current-balance amount) ERR_INSUFFICIENT_TOKENS)
+    (unwrap-panic (deduct-tokens tx-sender amount))
+    (unwrap-panic (record-transaction tx-sender "redemption" amount none))
+    (ok true)
+  )
+)
+
+(define-private (mint-tokens (producer principal) (amount uint) (transaction-type (string-ascii 20)))
+  (let
+    (
+      (current-data (default-to { balance: u0, total-earned: u0, last-reward-time: u0 }
+                                (map-get? producer-token-balance { producer: producer })))
+      (current-time (get-current-timestamp))
+    )
+    (var-set total-tokens-issued (+ (var-get total-tokens-issued) amount))
+    (map-set producer-token-balance
+      { producer: producer }
+      {
+        balance: (+ (get balance current-data) amount),
+        total-earned: (+ (get total-earned current-data) amount),
+        last-reward-time: current-time
+      }
+    )
+    (unwrap-panic (record-transaction producer transaction-type amount none))
+    (ok true)
+  )
+)
+
+(define-private (deduct-tokens (producer principal) (amount uint))
+  (let
+    (
+      (current-data (unwrap-panic (map-get? producer-token-balance { producer: producer })))
+    )
+    (map-set producer-token-balance
+      { producer: producer }
+      (merge current-data { balance: (- (get balance current-data) amount) })
+    )
+    (ok true)
+  )
+)
+
+(define-private (record-transaction (producer principal) (tx-type (string-ascii 20)) (amount uint) (recipient (optional principal)))
+  (let
+    (
+      (current-counter (default-to u0 (get counter (map-get? producer-tx-counter { producer: producer }))))
+      (new-counter (+ current-counter u1))
+      (current-time (get-current-timestamp))
+    )
+    (map-set producer-tx-counter { producer: producer } { counter: new-counter })
+    (map-set token-transactions
+      { producer: producer, tx-id: new-counter }
+      {
+        transaction-type: tx-type,
+        amount: amount,
+        recipient: recipient,
+        timestamp: current-time
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-token-balance (producer principal))
+  (default-to u0 (get balance (map-get? producer-token-balance { producer: producer })))
+)
+
+(define-read-only (get-token-stats (producer principal))
+  (map-get? producer-token-balance { producer: producer })
+)
+
+(define-read-only (get-token-transaction (producer principal) (tx-id uint))
+  (map-get? token-transactions { producer: producer, tx-id: tx-id })
+)
+
+(define-read-only (get-total-tokens-issued)
+  (var-get total-tokens-issued)
 )
