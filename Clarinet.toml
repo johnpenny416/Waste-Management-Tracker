@@ -9,6 +9,11 @@ requirements = []
 path = 'contracts/Waste-Management-Tracker.clar'
 clarity_version = 3
 epoch = 3.1
+
+[contracts.batch-manager]
+path = 'contracts/batch-manager.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
